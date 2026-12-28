@@ -6,8 +6,12 @@
 #include "aiquerystoragemodel.h"
 #include <QShortcut>
 #include "texstudio.h"
+#include "qdocumentsearch.h"
 
 extern Texstudio *txsInstance;
+
+/// key for the original content blocks of an anthropic answer. It is only present while tool calls are processed
+static const QString anthropicContentKey="anthropic_content";
 
 AIChatAssistant::AIChatAssistant(QWidget *parent)
     : QWidget{parent}
@@ -150,6 +154,7 @@ AIChatAssistant::AIChatAssistant(QWidget *parent)
     ly->addWidget(splt);
     setLayout(ly);
     setWindowTitle(tr("AI chat assistant"));
+    setFocusProxy(leEntry);
     leEntry->setFocus();
 
     resize(config->ai_width,config->ai_height);
@@ -192,13 +197,21 @@ void AIChatAssistant::setQueryText(const QString &text)
  */
 void AIChatAssistant::clearConversation()
 {
+    stopRequest();
     ja_messages=QJsonArray();
-    const QString fileName=QDateTime::currentDateTime().toString("yyyyMMddHHmmss")+"_conversation.json";
-    m_conversationFileName=config->configBaseDir+"/ai_conversation/"+fileName;
+    startConversationFile();
     // clear result widget
     chatmodel->clear();
     // clear textedit
     leEntry->clear();
+}
+/*!
+ * \brief choose a new file for storing the conversation and add it to the list of conversations
+ */
+void AIChatAssistant::startConversationFile()
+{
+    const QString fileName=QDateTime::currentDateTime().toString("yyyyMMddHHmmss")+"_conversation.json";
+    m_conversationFileName=config->configBaseDir+"/ai_conversation/"+fileName;
     // append new filename to list of conversations
     AIQueryStorageModel *model=dynamic_cast<AIQueryStorageModel *>(treeView->model());
     model->addFileName(fileName);
@@ -218,24 +231,17 @@ void AIChatAssistant::slotSend(bool fromToolCall)
 {
     if(config->ai_provider==0){
         //disabled
-        // TODO
-        qDebug()<<"AI provider disabled. Please activate in options.";
+        updateConversationForChatview();
+        addMessage(tr("AI chat disabled. Please select an AI provider in the settings."),Sender::Error);
         return;
     }
     if(m_reply){
         // if reply is active, stop it
-        m_reply->abort();
-        if(m_reply)
-            m_reply->deleteLater();
-        m_reply=nullptr;
-        m_actSend->setToolTip(tr("Send Query to AI provider"));
-        m_actSend->setIcon(getRealIcon("document-send"));
-        // remove last message from conversation
-        ja_messages.removeLast();
+        stopRequest();
         return;
     }
     QString question=leEntry->toPlainText();
-    if(question.isEmpty()){
+    if(question.isEmpty() && !fromToolCall){
         return;
     }
     if(!networkManager){
@@ -245,9 +251,16 @@ void AIChatAssistant::slotSend(bool fromToolCall)
     // clear previous response
     m_response.clear();
     m_streamToolCalls.clear();
-    chatmodel->clear(); // for now, show contain history
-    // add question to treeWidget
-    // TODO !
+    m_streamBlocks.clear();
+    m_streamError.clear();
+    m_stopReason.clear();
+    if(!fromToolCall){
+        m_questionStart=ja_messages.size();
+    }
+    if(m_conversationFileName.isEmpty() && config->ai_recordConversation){
+        // dock is used without explicitly starting a new conversation
+        startConversationFile();
+    }
 
     QString url;
     switch(config->ai_provider){
@@ -265,10 +278,12 @@ void AIChatAssistant::slotSend(bool fromToolCall)
             url="https://api.mistral.ai/v1/chat/completions";
     }
 
+    const bool anthropicFormat=url.endsWith("/v1/messages");
+
     QJsonObject dd;
     dd["model"]=config->ai_preferredModel;
 
-    if(url.endsWith("/v1/messages")){
+    if(anthropicFormat){
         // anthropic compatible API, max_tokens is required
         dd["max_tokens"]=config->ai_maxTokens;
     }
@@ -292,33 +307,23 @@ void AIChatAssistant::slotSend(bool fromToolCall)
     if(config->ai_streamResults){
         dd["stream"] = true;
         m_sse.reset();
-        m_timer=new QTimer();
+        m_timer=new QTimer(this);
         m_timer->setInterval(100);
         connect(m_timer,&QTimer::timeout,this,&AIChatAssistant::slotUpdateResults);
     }
     if(config->ai_useFunctions){
         // advertise available tool calls
-        bool useOpenAIFormat=!url.endsWith("/v1/messages");
-        QJsonArray ja_functions=makeFunctionsJsonArray(useOpenAIFormat);
+        QJsonArray ja_functions=makeFunctionsJsonArray(!anthropicFormat);
         dd["tools"]=ja_functions;
     }
     if(ja_messages.isEmpty() and !config->ai_systemPrompt.isEmpty()){
-        // add system prompt to query
-        if(url.endsWith("/v1/messages")){
-            // anthropic compatible API
-            QString msg=config->ai_systemPrompt;
-            msg.replace("%txsSelectedText%",tfGetSelection());
-            dd["system"]=msg;
-        }else{
-            // openai compatible API, system prompt only as first message
-            QJsonObject ja_message;
-            ja_message["role"]="system";
-            QString msg=config->ai_systemPrompt;
-            msg.replace("%txsSelectedText%",tfGetSelection());
-            ja_message["content"]=msg;
-            ja_messages.append(ja_message);
-        }
-
+        // add system prompt as first message of the conversation
+        QJsonObject ja_message;
+        ja_message["role"]="system";
+        QString msg=config->ai_systemPrompt;
+        msg.replace("%txsSelectedText%",tfGetSelection());
+        ja_message["content"]=msg;
+        ja_messages.append(ja_message);
     }
     if(!fromToolCall){
         // add message from user to conversation
@@ -332,12 +337,21 @@ void AIChatAssistant::slotSend(bool fromToolCall)
         //ja_messages=QJsonArray();
         ja_messages.append(ja_message);
     }
+    updateConversationForChatview();
 
-    dd["messages"]=ja_messages;
+    if(anthropicFormat){
+        QString systemPrompt;
+        dd["messages"]=messagesForAnthropic(ja_messages,systemPrompt);
+        if(!systemPrompt.isEmpty()){
+            dd["system"]=systemPrompt;
+        }
+    }else{
+        dd["messages"]=ja_messages;
+    }
 
     QJsonDocument jsonDoc(dd);
     QString data=jsonDoc.toJson();
-    if(url.endsWith("/v1/messages")){
+    if(anthropicFormat){
         // anthropic compatible API
         QNetworkRequest request = QNetworkRequest(QUrl(url));
         request.setRawHeader("User-Agent", "TeXstudio Chat Assistant");
@@ -355,17 +369,24 @@ void AIChatAssistant::slotSend(bool fromToolCall)
         request.setRawHeader("Authorization", QString("Bearer %1").arg(config->ai_apikey).toUtf8());
         m_reply = networkManager->post(request,data.toUtf8());
     }
-    connect(networkManager, &QNetworkAccessManager::finished, this, &AIChatAssistant::onRequestCompleted);
-#if QT_VERSION_MAJOR<6
-    connect(m_reply, SIGNAL(error(QNetworkReply::NetworkError)), this, SLOT(onRequestError(QNetworkReply::NetworkError)));
-#else
-    connect(m_reply, &QNetworkReply::errorOccurred, this, &AIChatAssistant::onRequestError);
-#endif
+    // connect to the reply, not to the network manager which lives longer than a single request. Errors are signaled by finished as well.
+    connect(m_reply, &QNetworkReply::finished, this, [this,reply=m_reply](){
+        onRequestCompleted(reply);
+    });
     // use btSend as stop button
     m_actSend->setToolTip(tr("Stop current query !"));
     m_actSend->setIcon(getRealIcon("stop"));
     if(m_timer){
         m_timer->start();
+    }
+}
+/*!
+ * \brief stop the current request if there is any
+ */
+void AIChatAssistant::stopRequest()
+{
+    if(m_reply){
+        m_reply->abort(); // emits finished, i.e. onRequestCompleted cleans up
     }
 }
 /*!
@@ -620,39 +641,60 @@ void AIChatAssistant::slotSearch()
 /*!
  * \brief read stream results from ai provider
  */
- void AIChatAssistant::slotUpdateResults()
+void AIChatAssistant::slotUpdateResults()
 {
-     if (!m_reply || m_reply->error() != QNetworkReply::NoError) return;
-     QByteArray data=m_reply->readAll();
-     if(!data.isEmpty()){
-         updateStreamedConversation(data,false);
-     }
+    // leave everything which is not a stream (errors, servers which don't support streaming) to onRequestCompleted
+    if (!m_reply || m_reply->error() != QNetworkReply::NoError || !isEventStream(m_reply)) return;
+    QByteArray data=m_reply->readAll();
+    if(!data.isEmpty()){
+        updateStreamedConversation(data,false);
+    }
 }
 /*!
- * \brief handle communication error with ai provider
+ * \brief check if reply is a stream of server sent events
  */
-void AIChatAssistant::onRequestError(QNetworkReply::NetworkError code)
+bool AIChatAssistant::isEventStream(const QNetworkReply *reply)
 {
-    qDebug()<<"Error:"<<code;
-    if(m_reply){
-        qDebug()<<m_reply->errorString();
-
-        // present error in textBrowser
-        addMessage(QString("Error: "+m_reply->errorString()),Sender::Error);
-
-        m_actSend->setToolTip(tr("Send Query to AI provider"));
-        m_actSend->setIcon(getRealIcon("document-send"));
-        m_reply->deleteLater();
+    return reply->header(QNetworkRequest::ContentTypeHeader).toString().startsWith("text/event-stream");
+}
+/*!
+ * \brief extract the error message from the answer of an ai provider
+ * \return empty string if it does not contain an error
+ */
+QString AIChatAssistant::errorText(const QJsonObject &answer)
+{
+    const QJsonValue error=answer["error"];
+    if(error.isString()) return error.toString();
+    if(error.isObject()){
+        const QString message=error.toObject()["message"].toString();
+        return message.isEmpty() ? QString::fromUtf8(QJsonDocument(error.toObject()).toJson(QJsonDocument::Compact)) : message;
     }
-    m_reply=nullptr;
-    if(m_timer){
-        m_timer->stop();
-        delete m_timer;
-        m_timer=nullptr;
+    if(answer["message"].isString()) return answer["message"].toString();
+    if(answer["detail"].isString()) return answer["detail"].toString();
+    if(answer["detail"].isArray()) return QString::fromUtf8(QJsonDocument(answer["detail"].toArray()).toJson(QJsonDocument::Compact));
+    return QString();
+}
+/*!
+ * \brief remove unanswered question from conversation, so that it is not sent again with the next question
+ */
+void AIChatAssistant::discardQuestion()
+{
+    while(ja_messages.size()>m_questionStart){
+        ja_messages.removeLast();
     }
+}
+/*!
+ * \brief present error in chat view and discard the question
+ * The question is still present in the entry widget and can be sent again.
+ */
+void AIChatAssistant::showError(const QString &message)
+{
+    discardQuestion();
+    addMessage(tr("Error: %1").arg(message),Sender::Error);
 }
 /*!
  * \brief handle received data from AI provider
+ * Called once for each request, no matter if it was successful, failed or was stopped
  */
 void AIChatAssistant::onRequestCompleted(QNetworkReply *nreply)
 {
@@ -661,76 +703,107 @@ void AIChatAssistant::onRequestCompleted(QNetworkReply *nreply)
         delete m_timer;
         m_timer=nullptr;
     }
-    if (!nreply || nreply->error() != QNetworkReply::NoError) return;
-    QByteArray data=nreply->readAll();
-    const bool isStream=nreply->header(QNetworkRequest::ContentTypeHeader).toString().startsWith("text/event-stream");
-    if(data.isEmpty() && !isStream) return; // work-around, seems to happen with mistral during multiple tool calls
-    if(isStream){
-        // data may be empty as slotUpdateResults has already read everything, still the stream needs to be finished
-        updateStreamedConversation(data,true);
-        if(!m_streamToolCalls.isEmpty() && config->ai_useFunctions){
-            QJsonArray ja_toolCalls;
-            for(const QJsonObject &tc:std::as_const(m_streamToolCalls)){
-                ja_toolCalls.append(tc);
-            }
-            m_streamToolCalls.clear();
-            nreply->deleteLater();
-            m_reply=nullptr;
-            QJsonObject jo_message;
-            jo_message["tool_calls"]=ja_toolCalls;
-            handleToolCall(jo_message);
-            return;
-        }
-    }else{
-        QJsonDocument doc=QJsonDocument::fromJson(data);
-        QJsonObject obj=doc.object();
-        QJsonArray arr=obj["choices"].toArray();
-        if(arr.size()>0){
-            QJsonObject ja_choice=arr[0].toObject();
-            if(ja_choice["finish_reason"].toString().startsWith("tool") && config->ai_useFunctions){
-                // tool call, handle instead of inserting
-                // completely ignored when disabled
-                nreply->deleteLater();
-                m_reply=nullptr;
-                handleToolCall(ja_choice["message"].toObject());
-                return;
-            }else{
-                QJsonObject ja_message=ja_choice["message"].toObject();
-                ja_messages.append(ja_message); // update conversation
-                m_response=ja_message["content"].toString();
-                updateConversationForChatview();
-                // check if macro, then execute instead of insert
-                if(m_response.contains("```javascript")||m_response.contains("```bash")){ // mistral ai sometimes declares txs macros as bash
-                    m_actInsert->setToolTip(tr("Execute as macro"));
-                }else{
-                    m_actInsert->setToolTip(tr("Insert into text"));
-                }
-            }
-        }else{
-            // try anthropic api format
-            if(obj.contains("type")&&obj["type"].toString()=="message"){
-                QJsonArray arr=obj["content"].toArray();
-                QJsonObject ja_message=arr[0].toObject();
-                ja_message.remove("type"); // get to same format as openai
-                ja_message["role"]=QString("assistant");
-                QJsonValue content=ja_message.take("text");
-                ja_message["content"]=content;
-                ja_messages.append(ja_message); // update conversation
-                m_response=content.toString();
-                updateConversationForChatview();
-                // check if macro, then execute instead of insert
-                if(m_response.contains("```javascript")||m_response.contains("```bash")){ // mistral ai sometimes declares txs macros as bash
-                    m_actInsert->setToolTip(tr("Execute as macro"));
-                }else{
-                    m_actInsert->setToolTip(tr("Insert into text"));
-                }
-            }
-        }
-    }
     nreply->deleteLater();
     m_reply=nullptr;
     m_actSend->setToolTip(tr("Send Query to AI provider"));
     m_actSend->setIcon(getRealIcon("document-send"));
+
+    if(nreply->error()==QNetworkReply::OperationCanceledError){
+        // stopped by user
+        discardQuestion();
+        return;
+    }
+    const QByteArray data=nreply->readAll();
+    if(nreply->error()!=QNetworkReply::NoError){
+        // the server usually explains what is wrong, e.g. unknown model
+        const QString message=errorText(QJsonDocument::fromJson(data).object());
+        showError(message.isEmpty() ? nreply->errorString() : message);
+        return;
+    }
+
+    QJsonObject ja_message;
+    if(isEventStream(nreply)){
+        // data may be empty as slotUpdateResults has already read everything, still the stream needs to be finished
+        updateStreamedConversation(data,true);
+        if(!m_streamError.isEmpty()){
+            showError(m_streamError);
+            return;
+        }
+        if(m_streamBlocks.isEmpty()){
+            ja_message["content"]=m_response;
+            QJsonArray ja_toolCalls;
+            for(const QJsonObject &tc:std::as_const(m_streamToolCalls)){
+                ja_toolCalls.append(tc);
+            }
+            if(!ja_toolCalls.isEmpty()){
+                ja_message["tool_calls"]=ja_toolCalls;
+            }
+        }else{
+            QJsonArray ja_content;
+            for(QJsonObject block:std::as_const(m_streamBlocks)){
+                if(block["type"].toString()=="tool_use"){
+                    // arguments are streamed as text
+                    block["input"]=QJsonDocument::fromJson(block["input"].toString().toUtf8()).object();
+                }
+                ja_content.append(block);
+            }
+            ja_message=messageFromAnthropic(ja_content);
+        }
+    }else{
+        const QJsonObject obj=QJsonDocument::fromJson(data).object();
+        const QJsonArray arr=obj["choices"].toArray();
+        if(arr.size()>0){
+            const QJsonObject ja_choice=arr[0].toObject();
+            ja_message=ja_choice["message"].toObject();
+            m_stopReason=ja_choice["finish_reason"].toString();
+        }else if(obj["type"].toString()=="message"){
+            // anthropic api format
+            ja_message=messageFromAnthropic(obj["content"].toArray());
+            m_stopReason=obj["stop_reason"].toString();
+        }else{
+            const QString message=errorText(obj);
+            showError(message.isEmpty() ? tr("The answer of the AI provider is not understood.") : message);
+            return;
+        }
+    }
+    handleAnswer(ja_message);
+}
+/*!
+ * \brief handle complete answer
+ * Either run the requested tools or add the answer to the conversation
+ * \param ja_message message in openai format
+ */
+void AIChatAssistant::handleAnswer(QJsonObject ja_message)
+{
+    const bool isCutOff=m_stopReason=="length" || m_stopReason=="max_tokens";
+    if(!ja_message["tool_calls"].toArray().isEmpty() && config->ai_useFunctions && !isCutOff && m_stopReason!="refusal"){
+        // tool call, handle instead of inserting
+        // completely ignored when disabled. Arguments may be incomplete if the answer is cut off.
+        handleToolCall(ja_message);
+        return;
+    }
+    ja_message.remove("tool_calls"); // the provider would expect a result for each of them
+    ja_message.remove(anthropicContentKey);
+    ja_message["role"]="assistant";
+    m_response=ja_message["content"].toString();
+    if(m_response.isEmpty()){
+        showError(m_stopReason.isEmpty() ? tr("The answer is empty.") : tr("The answer is empty (%1).").arg(m_stopReason));
+        return;
+    }
+    // original content is only needed as long as the answer is in progress
+    for(int i=m_questionStart;i<ja_messages.size();++i){
+        QJsonObject obj=ja_messages[i].toObject();
+        if(obj.contains(anthropicContentKey)){
+            obj.remove(anthropicContentKey);
+            ja_messages[i]=obj;
+        }
+    }
+    ja_messages.append(ja_message); // update conversation
+    updateConversationForChatview();
+    if(isCutOff){
+        addMessage(tr("The answer is incomplete, the maximum number of tokens was reached."),Sender::Error);
+    }
+    updateInsertToolTip();
     // update record of conversation
     if(config->ai_recordConversation){
         QString conv=makeJsonDoc();
@@ -738,11 +811,115 @@ void AIChatAssistant::onRequestCompleted(QNetworkReply *nreply)
     }
 }
 /*!
+ * \brief adapt tooltip of insert action to the last response
+ */
+void AIChatAssistant::updateInsertToolTip()
+{
+    // check if macro, then execute instead of insert
+    if(m_response.contains("```javascript")||m_response.contains("```bash")){ // mistral ai sometimes declares txs macros as bash
+        m_actInsert->setToolTip(tr("Execute as macro"));
+    }else{
+        if(m_response.contains("```latex")){
+            m_actInsert->setToolTip(tr("Insert code into text"));
+        }else{
+            m_actInsert->setToolTip(tr("Insert into text"));
+        }
+    }
+}
+/*!
+ * \brief convert content blocks of an anthropic answer into a message in openai format
+ * An answer may start with (empty) thinking blocks and contain several texts and tool calls.
+ */
+QJsonObject AIChatAssistant::messageFromAnthropic(const QJsonArray &content)
+{
+    QString text;
+    QJsonArray ja_toolCalls;
+    for(const QJsonValue &v:content){
+        const QJsonObject block=v.toObject();
+        const QString type=block["type"].toString();
+        if(type=="text"){
+            text+=block["text"].toString();
+        }else if(type=="tool_use"){
+            const QString arguments=QString::fromUtf8(QJsonDocument(block["input"].toObject()).toJson(QJsonDocument::Compact));
+            ja_toolCalls.append(QJsonObject{
+                {"id",block["id"]},
+                {"type","function"},
+                {"function",QJsonObject{{"name",block["name"]},{"arguments",arguments}}}
+            });
+        }
+    }
+    QJsonObject ja_message{{"role","assistant"},{"content",text}};
+    if(!ja_toolCalls.isEmpty()){
+        ja_message["tool_calls"]=ja_toolCalls;
+        ja_message[anthropicContentKey]=content;
+    }
+    return ja_message;
+}
+/*!
+ * \brief convert conversation from openai to anthropic format
+ * Tool calls and their results are content blocks of assistant/user messages. All results of an answer need to be in a single message.
+ * \param messages
+ * \param systemPrompt is not part of the messages, so it is returned separately
+ */
+QJsonArray AIChatAssistant::messagesForAnthropic(const QJsonArray &messages, QString &systemPrompt)
+{
+    QJsonArray result;
+    QJsonArray ja_toolResults;
+    const auto addToolResults=[&](){
+        if(ja_toolResults.isEmpty()) return;
+        result.append(QJsonObject{{"role","user"},{"content",ja_toolResults}});
+        ja_toolResults=QJsonArray();
+    };
+    for(const QJsonValue &v:messages){
+        const QJsonObject message=v.toObject();
+        const QString role=message["role"].toString();
+        const QString text=message["content"].toString();
+        if(role=="tool"){
+            ja_toolResults.append(QJsonObject{
+                {"type","tool_result"},
+                {"tool_use_id",message["tool_call_id"]},
+                {"content",text}
+            });
+            continue;
+        }
+        addToolResults();
+        if(role=="system"){
+            systemPrompt=text;
+            continue;
+        }
+        const QJsonArray ja_toolCalls=message["tool_calls"].toArray();
+        if(message.contains(anthropicContentKey)){
+            // thinking needs to be sent back unchanged while tool calls are processed
+            result.append(QJsonObject{{"role",role},{"content",message[anthropicContentKey]}});
+        }else if(!ja_toolCalls.isEmpty()){
+            QJsonArray ja_content;
+            if(!text.isEmpty()){
+                ja_content.append(QJsonObject{{"type","text"},{"text",text}});
+            }
+            for(const QJsonValue &call:ja_toolCalls){
+                const QJsonObject function=call.toObject()["function"].toObject();
+                ja_content.append(QJsonObject{
+                    {"type","tool_use"},
+                    {"id",call.toObject()["id"]},
+                    {"name",function["name"]},
+                    {"input",QJsonDocument::fromJson(function["arguments"].toString().toUtf8()).object()}
+                });
+            }
+            result.append(QJsonObject{{"role",role},{"content",ja_content}});
+        }else if(!text.isEmpty()){
+            result.append(QJsonObject{{"role",role},{"content",text}});
+        }
+    }
+    addToolResults();
+    return result;
+}
+/*!
  * \brief show query and results of recorded conversation
  * \param index
  */
 void AIChatAssistant::onTreeViewClicked(const QModelIndex &index)
 {
+    stopRequest();
     AIQueryStorageModel *model=dynamic_cast<AIQueryStorageModel *>(treeView->model());
     QString filename=model->getFileName(index);
     QFile file(filename);
@@ -755,16 +932,7 @@ void AIChatAssistant::onTreeViewClicked(const QModelIndex &index)
         // prepare last response
         QJsonObject ja_message=ja_messages.last().toObject();
         m_response=ja_message["content"].toString();
-        // check if macro, then execute instead of insert
-        if(m_response.contains("```javascript")||m_response.contains("```bash")){ // mistral ai sometimes declares txs macros as bash
-            m_actInsert->setToolTip(tr("Execute as macro"));
-        }else{
-            if(m_response.contains("```latex")){
-                m_actInsert->setToolTip(tr("Insert code into text"));
-            }else{
-                m_actInsert->setToolTip(tr("Insert into text"));
-            }
-        }
+        updateInsertToolTip();
     }else{
         // no query sent yet
         ja_messages=QJsonArray();
@@ -869,37 +1037,35 @@ void AIChatAssistant::updateStreamedConversation(const QByteArray &data, bool en
     // reads end anywhere, m_sse keeps a partial event until the next read completes it
     const llm::SseCallback onEvent=[this](const llm::SseEvent &ev){
         m_response+=streamDeltaText(ev.data);
-        collectStreamToolCalls(ev.data);
+        collectStreamedData(ev.data);
     };
     m_sse.feed(std::string_view(data.constData(),static_cast<size_t>(data.size())),onEvent);
     if(endOfStream){
         m_sse.finish(onEvent);
     }
-    if(!m_streamToolCalls.isEmpty() && m_response.isEmpty()){
-        return; // pure tool call, handled when the stream has finished
+    if(!m_response.isEmpty()){
+        // show what is known so far, it is added to the conversation when the answer is complete
+        updateConversationForChatview();
+        addMessage(m_response,Sender::Them);
     }
-    // check if last message is a question
-    // add a new message to conversation
-    QJsonObject ja_message=ja_messages.last().toObject();
-    if(ja_message["role"]=="user"){
-        ja_message=QJsonObject();
-    }else{
-        ja_messages.removeLast();
-    }
-    ja_message["role"]="assistant";
-    ja_message["content"]=m_response;
-    ja_messages.append(ja_message);
-    updateConversationForChatview();
 }
 /*!
- * \brief accumulate tool call fragments of one streamed event (openai or anthropic format)
+ * \brief collect everything but plain text from one streamed event (openai or anthropic format)
+ * i.e. tool calls, content blocks, reason for stopping and errors
  */
-void AIChatAssistant::collectStreamToolCalls(const std::string &eventData)
+void AIChatAssistant::collectStreamedData(const std::string &eventData)
 {
-    QJsonObject obj=QJsonDocument::fromJson(QByteArray::fromStdString(eventData)).object();
-    QJsonArray arr=obj["choices"].toArray();
+    const QJsonObject obj=QJsonDocument::fromJson(QByteArray::fromStdString(eventData)).object();
+    const QString error=errorText(obj);
+    if(!error.isEmpty()){
+        m_streamError=error;
+        return;
+    }
+    const QJsonArray arr=obj["choices"].toArray();
     if(arr.size()>0){
-        const QJsonArray ja_calls=arr[0].toObject()["delta"].toObject()["tool_calls"].toArray();
+        const QJsonObject ja_choice=arr[0].toObject();
+        if(ja_choice["finish_reason"].isString()) m_stopReason=ja_choice["finish_reason"].toString();
+        const QJsonArray ja_calls=ja_choice["delta"].toObject()["tool_calls"].toArray();
         for(const QJsonValue &v:ja_calls){
             QJsonObject call=v.toObject();
             const int index=call["index"].toInt(0);
@@ -917,21 +1083,27 @@ void AIChatAssistant::collectStreamToolCalls(const std::string &eventData)
     const QString type=obj["type"].toString();
     const int index=obj["index"].toInt(0);
     if(type=="content_block_start"){
-        const QJsonObject block=obj["content_block"].toObject();
+        QJsonObject block=obj["content_block"].toObject();
         if(block["type"].toString()=="tool_use"){
-            QJsonObject &tc=m_streamToolCalls[index];
-            tc["id"]=block["id"];
-            tc["type"]="function";
-            tc["function"]=QJsonObject{{"name",block["name"]},{"arguments",QString()}};
+            block["input"]=QString(); // arguments follow as fragments of text
         }
-    }else if(type=="content_block_delta"){
+        m_streamBlocks[index]=block;
+    }else if(type=="content_block_delta" && m_streamBlocks.contains(index)){
         const QJsonObject delta=obj["delta"].toObject();
-        if(delta["type"].toString()=="input_json_delta"&&m_streamToolCalls.contains(index)){
-            QJsonObject &tc=m_streamToolCalls[index];
-            QJsonObject fn=tc["function"].toObject();
-            fn["arguments"]=fn["arguments"].toString()+delta["partial_json"].toString();
-            tc["function"]=fn;
+        const QString deltaType=delta["type"].toString();
+        QJsonObject &block=m_streamBlocks[index];
+        if(deltaType=="text_delta"){
+            block["text"]=block["text"].toString()+delta["text"].toString();
+        }else if(deltaType=="input_json_delta"){
+            block["input"]=block["input"].toString()+delta["partial_json"].toString();
+        }else if(deltaType=="thinking_delta"){
+            block["thinking"]=block["thinking"].toString()+delta["thinking"].toString();
+        }else if(deltaType=="signature_delta"){
+            block["signature"]=delta["signature"];
         }
+    }else if(type=="message_delta"){
+        const QJsonValue reason=obj["delta"].toObject()["stop_reason"];
+        if(reason.isString()) m_stopReason=reason.toString();
     }
 }
 /*!
@@ -1002,8 +1174,7 @@ QJsonArray AIChatAssistant::makeFunctionsJsonArray(bool opanAIFormat) const
             ja_functions.append(jo_functionObject);
         }
     }else{
-        // antrhopic format, only name and description
-        QJsonArray ja_functions;
+        // anthropic format
         for (const ToolFunction &tf : m_toolFunctions) {
             QJsonObject jo_tool;
             jo_tool["name"] = tf.name;
@@ -1047,9 +1218,6 @@ QJsonArray AIChatAssistant::makeFunctionsJsonArray(bool opanAIFormat) const
             jo_tool["input_schema"] = jo_schema;
             ja_functions.append(jo_tool);
         }
-
-        // in the request body:
-        // requestBody["tools"] = ja_tools;
     }
 
     return ja_functions;
@@ -1060,45 +1228,47 @@ QJsonArray AIChatAssistant::makeFunctionsJsonArray(bool opanAIFormat) const
  */
 void AIChatAssistant::handleToolCall(QJsonObject jo)
 {
-    QJsonArray ja_toolCalls=jo["tool_calls"].toArray();
+    QJsonArray ja_toolCalls;
+    QJsonArray ja_results;
     // iterate over tool calls and execute them
-    for(const QJsonValue &toolCall:ja_toolCalls){
-        QJsonObject jo_toolCall=toolCall.toObject();
-        QString id=jo_toolCall["id"].toString();
-        QJsonObject jo_function=jo_toolCall["function"].toObject();
-        QString name=jo_function["name"].toString();
-        for(ToolFunction tf:m_toolFunctions){
+    const QJsonArray ja_requestedCalls=jo["tool_calls"].toArray();
+    for(const QJsonValue &toolCall:ja_requestedCalls){
+        const QJsonObject jo_toolCall=toolCall.toObject();
+        const QString id=jo_toolCall["id"].toString();
+        const QJsonObject jo_function=jo_toolCall["function"].toObject();
+        const QString name=jo_function["name"].toString();
+        // each call needs an answer, even if it can't be executed
+        QString result="operation:failed, unknown function "+name;
+        for(const ToolFunction &tf:std::as_const(m_toolFunctions)){
             if(tf.name!=name) continue;
             qDebug()<<"Tool call:"<<tf.name;
-
-            // get file name of current file and return it to AI provider
-            const QString arg=jo_function["arguments"].toString();
-            QString result=tf.func(arg); // for now, no parameters
-            // generate a tool call message
-            {
-                QJsonObject jo_message;
-                jo_message["role"]="assistant";
-                QJsonArray ja_toolCalls;
-                QJsonObject jo_toolCall{
-                    {"id",id},
-                    {"type","function"},
-                    {"function",jo_function}
-                };
-                ja_toolCalls.append(jo_toolCall);
-                jo_message["tool_calls"]=ja_toolCalls;
-                jo_message["content"]="";
-                ja_messages.append(jo_message);
-            }
-            // generate answer message
-            {
-                QJsonObject jo_message;
-                jo_message["role"]="tool";
-                jo_message["tool_call_id"]=id;
-                jo_message["name"]=name;
-                jo_message["content"]=result;
-                ja_messages.append(jo_message);
-            }
+            result=tf.func(jo_function["arguments"].toString());
+            break;
         }
+        ja_toolCalls.append(QJsonObject{
+            {"id",id},
+            {"type","function"},
+            {"function",jo_function}
+        });
+        ja_results.append(QJsonObject{
+            {"role","tool"},
+            {"tool_call_id",id},
+            {"name",name},
+            {"content",result}
+        });
+    }
+    // one message with all tool calls, followed by the results
+    QJsonObject jo_message{
+        {"role","assistant"},
+        {"content",jo["content"].toString()},
+        {"tool_calls",ja_toolCalls}
+    };
+    if(jo.contains(anthropicContentKey)){
+        jo_message[anthropicContentKey]=jo[anthropicContentKey];
+    }
+    ja_messages.append(jo_message);
+    for(const QJsonValue &result:std::as_const(ja_results)){
+        ja_messages.append(result);
     }
     slotSend(true); // send updated conversation to AI provider
 }
@@ -1240,6 +1410,7 @@ QString AIChatAssistant::tfSetCursor(const QString arg) const
         QDocumentCursor cursor = ed->cursor();
         int ln=args["line"]; // line numbers start with 1 for user, but with 0 in cursor
         int col=args.value("column",0);
+        if(ln<0 || ln>=ed->document()->lineCount()) return "operation:failed, invalid line number";
         cursor.moveTo(ln,col);
         ed->setCursor(cursor);
     }
@@ -1354,36 +1525,34 @@ QString AIChatAssistant::tfFindText(const QString arg, bool regExp) const
     QString text=args["text"]; // text to find
     // replace \\ with \ in text, as this is how it is given by LLMs in many cases
     text.replace("\\\\","\\");
-    bool withinCurrentSelection=args.contains("withinCurrentSelection");
+    bool withinCurrentSelection=args.value("withinCurrentSelection")=="true";
     QEditor *ed=txsInstance->currentEditor();
-    if(ed){
-        ed->find(text,false,regExp,false,false,true,withinCurrentSelection);
-        QDocumentCursor cursor=ed->cursor();
-        if(cursor.hasSelection()){
-            int i=cursor.lineNumber();
-            int start=cursor.startColumnNumber();
-            if(regExp){
-                QString selectedText=cursor.selectedText();
-                QString result=QString("foundText:%1,line:%2,column:%3,length:%4").arg(selectedText).arg(i).arg(start).arg(selectedText.length());
-                QRegularExpression re(text);
-                QRegularExpressionMatch match=re.match(selectedText);
-                if(match.hasMatch()){
-                    QStringList submatches;
-                    for(int i=1;i<match.lastCapturedIndex();++i){
-                        submatches.append(match.captured(i));
-                    }
-                    if(submatches.size()>0){
-                        result+=",submatches:"+submatches.join(",");
-                    }
-                }
-                qDebug()<<result;
-                return result;
-            }else{
-                return QString("foundText:%1,line:%2,column:%3,length:%4").arg(text).arg(i).arg(start).arg(text.length());
-            }
+    if(!ed) return "operation:failed, no editor";
+    // don't use the search panel, it asks the user how to continue when the end of the document is reached
+    QDocumentSearch::Options options=QDocumentSearch::Silent;
+    if(regExp) options|=QDocumentSearch::RegExp;
+    QDocumentSearch search(ed,text,options);
+    if(withinCurrentSelection){
+        search.setScope(ed->cursor());
+    }else{
+        search.setCursor(ed->cursor().selectionEnd());
+    }
+    search.next(false,false,false,false);
+    const QDocumentCursor cursor=search.cursor();
+    if(!cursor.isValid() || !cursor.hasSelection()) return "operation:failed, text not found after current cursor position";
+    ed->setCursor(cursor);
+    const QString selectedText=cursor.selectedText();
+    QString result=QString("foundText:%1,line:%2,column:%3,length:%4").arg(selectedText).arg(cursor.lineNumber()).arg(cursor.startColumnNumber()).arg(selectedText.length());
+    if(regExp){
+        const QRegularExpression re(text,QRegularExpression::CaseInsensitiveOption);
+        const QRegularExpressionMatch match=re.match(selectedText);
+        QStringList submatches=match.capturedTexts();
+        if(submatches.size()>1){
+            submatches.removeFirst(); // complete match
+            result+=",submatches:"+submatches.join(",");
         }
     }
-    return "";
+    return result;
 }
 /*!
  * \brief replace selected text with given text
@@ -1411,7 +1580,7 @@ QString AIChatAssistant::tfReplaceSelectedText(const QString arg) const
 
 /*!
  * \brief return arguments for tool function, e.g. line number for set_cursor
- * Assumes integer arguments only
+ * Assumes integer arguments only, given as number or as string
  * \param parameter
  * \return
  */
@@ -1421,7 +1590,10 @@ QMap<QString, int> AIChatAssistant::retrieveToolArguments(const QString &paramet
     QJsonObject obj=doc.object();
     QMap<QString, int> args;
     for(auto it=obj.begin();it!=obj.end();++it){
-        args[it.key()]=it.value().toInt(-1);
+        // parameters are declared as string, i.e. {"line":"10"} is as valid as {"line":10}
+        bool ok;
+        const int value=it.value().toVariant().toInt(&ok);
+        args[it.key()]=ok ? value : -1;
     }
     return args;
 }
@@ -1437,7 +1609,7 @@ QMap<QString, QString> AIChatAssistant::retrieveToolArgumentsString(const QStrin
     QJsonObject obj=doc.object();
     QMap<QString, QString> args;
     for(auto it=obj.begin();it!=obj.end();++it){
-        args[it.key()]=it.value().toString();
+        args[it.key()]=it.value().toVariant().toString();
     }
     return args;
 }
@@ -1459,8 +1631,8 @@ void AIChatAssistant::registerToolFunctions()
                                     "*startLine:line number to start selection\nstartColumn:start column number for selection\nendLine:line number to end selection\nendColumn:end column number for selection",[this](QString input) { return this->tfSetSelection(input); }};
     m_toolFunctions<<ToolFunction{"get_line_length","Get length of a given line","*line:line number for which line length is wanted",[this](QString input) { return this->tfGetLineLength(input); }};
     m_toolFunctions<<ToolFunction{"get_number_lines","Get number of lines of current document","",[this](QString input) { return this->tfGetNumberLines(input); }};
-    m_toolFunctions<<ToolFunction{"find_text","Find text in current document and return first position (line,column,length) after the current cursor position. The result is also selected with the current cursor.","*text:search text,withinCurrentSelection:true is search is limited to current selected text",[this](QString input) { return this->tfFindText(input); }};
-    m_toolFunctions<<ToolFunction{"find_regexp","Find regular expression in current document and return first position (line,column,length) after the current cursor position. The result is also selected with the current cursor. Submatches are also returned","*text:search text that contains a regular expression\nwithinCurrentSelection:true is search is limited to current selected text",[this](QString input) { return this->tfFindText(input,true); }};
+    m_toolFunctions<<ToolFunction{"find_text","Find text in current document and return first position (line,column,length) after the current cursor position. The result is also selected with the current cursor.","*text:search text\nwithinCurrentSelection:true if search is limited to current selected text",[this](QString input) { return this->tfFindText(input); }};
+    m_toolFunctions<<ToolFunction{"find_regexp","Find regular expression in current document and return first position (line,column,length) after the current cursor position. The result is also selected with the current cursor. Submatches are also returned","*text:search text that contains a regular expression\nwithinCurrentSelection:true if search is limited to current selected text",[this](QString input) { return this->tfFindText(input,true); }};
     m_toolFunctions<<ToolFunction{"replace_selected_text","Replace selected text with given text. If no text is selected, insert given text at current cursor position","*text:text to replace with",[this](QString input) { return this->tfReplaceSelectedText(input); }};
 }
 /*!

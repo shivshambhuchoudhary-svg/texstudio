@@ -23,6 +23,9 @@ public:
     void executeQuery();
 
     static QString streamDeltaText(const std::string &eventData);
+    static QString errorText(const QJsonObject &answer);
+    static QJsonObject messageFromAnthropic(const QJsonArray &content);
+    static QJsonArray messagesForAnthropic(const QJsonArray &messages, QString &systemPrompt);
 signals:
     void insertText(QString text);
     void executeMacro(QString script);
@@ -36,7 +39,6 @@ private slots:
     void slotOptions();
     void slotSearch();
     void slotUpdateResults();
-    void onRequestError(QNetworkReply::NetworkError code);
     void onRequestCompleted(QNetworkReply *nreply);
     void onTreeViewClicked(const QModelIndex &index);
     void insertTextClicked(const QModelIndex &index);
@@ -62,10 +64,14 @@ protected:
     QMenu *m_newChatMenu;
 
     QString m_response;
-    QMap<int,QJsonObject> m_streamToolCalls; // tool calls assembled from streamed deltas
+    QString m_stopReason; // reason given by the provider for the end of the answer
+    QString m_streamError; // error reported within a stream
+    QMap<int,QJsonObject> m_streamToolCalls; // tool calls assembled from streamed deltas (openai format)
+    QMap<int,QJsonObject> m_streamBlocks; // content blocks assembled from streamed deltas (anthropic format)
     QString m_conversationFileName;
 
-    QJsonArray ja_messages;
+    QJsonArray ja_messages; // conversation in openai format
+    int m_questionStart = 0; // size of the conversation before the current question was added
 
     QTimer *m_timer = nullptr;
     llm::SseParser m_sse; // carries partial SSE lines/events between reads
@@ -78,9 +84,16 @@ protected:
     QString makeJsonDoc() const;
     void updateConversationForChatview();
     void updateStreamedConversation(const QByteArray &data, bool endOfStream);
+    void updateInsertToolTip();
+    void startConversationFile();
+    void stopRequest();
+    void discardQuestion();
+    void showError(const QString &message);
+    void handleAnswer(QJsonObject ja_message);
+    static bool isEventStream(const QNetworkReply *reply);
     QJsonArray makeFunctionsJsonArray(bool opanAIFormat=true) const;
     void handleToolCall(QJsonObject jo);
-    void collectStreamToolCalls(const std::string &eventData);
+    void collectStreamedData(const std::string &eventData);
 
     void addMessage (const QString &text, Sender sender);
     void insertTextAtCursor(const QString &text);

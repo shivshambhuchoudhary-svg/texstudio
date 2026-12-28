@@ -707,7 +707,7 @@ ConfigManager::ConfigManager(QObject *parent): QObject (parent),
     registerOption("AIchat/KnownModels",&ai_knownModels,QStringList(),nullptr);
     registerOption("AIchat/SystemPrompt",&ai_systemPrompt,"You are an assistant in a latex editor. You generate valid latex code inside an existing documents. You don't explain your result.");
     registerOption("AIchat/Temperature",&ai_temperature,"-");
-    registerOption("AIchat/maxTokens",&ai_maxTokens,1024);
+    registerOption("AIchat/maxTokens",&ai_maxTokens,16000);
     registerOption("AIchat/RecordConversation",&ai_recordConversation,true,&pseudoDialog->cbAIRecordConversation);
     registerOption("AIchat/StreamResults",&ai_streamResults,false);
     registerOption("AIchat/UseFunctions",&ai_useFunctions,true,&pseudoDialog->cbAIUseTools);
@@ -890,6 +890,10 @@ QSettings *ConfigManager::readSettings(bool reread)
     if(Version::compareStringVersion(txsVersionConfigWritten,"4.9.4")==Version::Lower){
         // insert <disable> at position 0
         ai_provider+=1;
+    }
+    if(Version::compareStringVersion(txsVersionConfigWritten,"4.9.11")==Version::Lower && ai_maxTokens==1024){
+        // previous default. It is too small for current models as their thinking counts as well.
+        ai_maxTokens=16000;
     }
 
 	config->beginGroup("texmaker");

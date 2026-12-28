@@ -106,7 +106,7 @@ QString TestManager::execute(TestLevel level, LatexEditorView* edView, QCodeEdit
             << new HelpTest(buildManager)
             << new UserMacroTest()
             << new TexStudioTest(level==TL_ALL)
-            << new AIChatAssistantTest()
+            << new AIChatAssistantTest(editor)
             << new GitTest(buildManager,level!=TL_AUTO);
 #ifndef NO_POPPLER_PREVIEW
     tests << new QSynctexTest();

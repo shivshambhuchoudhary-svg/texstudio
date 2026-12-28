@@ -16,6 +16,11 @@
 - don't clear logs on view commands [#3760](https://github.com/texstudio-org/texstudio/issues/3760)
 - fix synctex issue with utf8 filename characters [#4755](https://github.com/texstudio-org/texstudio/issues/4755)
 - provide ai chat interface as dock on right-hand side
+- fix crash when the ai chat window is opened a second time
+- fix ai chat with Anthropic: tools were never offered, answers which start with a thinking block were shown as empty, system prompt was lost after the first question
+- fix ai tool calls: line/column numbers were not understood, results were lost when streaming, search asked the user to restart from the beginning
+- ai chat shows the reason for a failed request as given by the provider. Failed questions are not sent again with the next question
+- ai chat dock stores the conversation without the need to start a new chat first
 - fix crash on macOS when quitting from the Dock while the PDF viewer is open [#4807](https://github.com/texstudio-org/texstudio/issues/4807)
 
 ## TeXstudio 4.9.10

@@ -527,6 +527,11 @@ Texstudio::Texstudio(QWidget *parent, Qt::WindowFlags flags, QSplashScreen *spla
 Texstudio::~Texstudio()
 {
     //structureTreeView->setModel(nullptr);
+    // their destructors use configManager which is destroyed before child widgets are
+    delete aiChatDlg;
+    aiChatDlg = nullptr;
+    delete aiChatWdg;
+    aiChatWdg = nullptr;
 	iconCache.clear();
 	QDocument::setDefaultFormatScheme(m_formatsOldDefault); //prevents crash when deleted latexeditorview accesses the default format scheme, as m_format is going to be deleted
 
@@ -6023,29 +6028,32 @@ void Texstudio::aiChat(const QString queryText)
         return;
     }
     AIChatAssistant *l_aiChatWdg=nullptr;
-    if(aiChatDlg==nullptr){
-        aiChatDlg = new QDialog(this);
-        l_aiChatWdg = new AIChatAssistant();
-        if(!l_aiChatWdg || !aiChatDlg){
-            // initialization failed
-            delete l_aiChatWdg;
-            delete aiChatDlg;
-            aiChatDlg=nullptr;
-            return;
+    if(aiChatDlg){
+        l_aiChatWdg=aiChatDlg->findChild<AIChatAssistant *>();
+        if(!queryText.isEmpty()){
+            l_aiChatWdg->clearConversation();
         }
+    }else{
+        aiChatDlg = new QDialog(this);
+        aiChatDlg->setWindowFlag(Qt::WindowMinMaxButtonsHint);
+        l_aiChatWdg = new AIChatAssistant();
         connect(l_aiChatWdg,&AIChatAssistant::insertText,this,&Texstudio::insertText);
         connect(l_aiChatWdg,&AIChatAssistant::executeMacro,this,[this](QString script){this->runScript(script);});
-        QVBoxLayout *layout = new QVBoxLayout(aiChatDlg);
-        aiChatDlg->setLayout(layout);
+        aiChatDlg->setWindowTitle(l_aiChatWdg->windowTitle());
         aiChatDlg->setModal(false);
-        aiChatDlg->resize(1000,400);
+        aiChatDlg->resize(l_aiChatWdg->size());
+        QVBoxLayout *layout = new QVBoxLayout(aiChatDlg);
+        layout->setContentsMargins(0,0,0,0);
+        layout->addWidget(l_aiChatWdg);
+        l_aiChatWdg->clearConversation();
     }
-
-    l_aiChatWdg->clearConversation();
     if(!queryText.isEmpty()){
         l_aiChatWdg->setQueryText(queryText);
     }
-    l_aiChatWdg->show();
+    aiChatDlg->show();
+    aiChatDlg->raise();
+    aiChatDlg->activateWindow();
+    l_aiChatWdg->setFocus();
     if(!queryText.isEmpty()){
         // in case of preset query, execute query
         l_aiChatWdg->executeQuery();
